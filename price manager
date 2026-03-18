@@ -1,0 +1,538 @@
+<?php
+/**
+ * Plugin Name: Blink Categorias Manager
+ * Plugin URI: https://blink.cr/
+ * Description: Panel para identificar, visualizar, buscar, documentar y exportar categorías de productos de WooCommerce.
+ * Version: 1.0.0
+ * Author: Blink
+ * Author URI: https://blink.cr/
+ * License: GPL2+
+ * Text Domain: blink-categorias-manager
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+if (!class_exists('Blink_Categorias_Manager')) {
+
+    class Blink_Categorias_Manager {
+
+        private $option_notes_global = 'blink_cm_global_notes';
+        private $option_notes_by_cat  = 'blink_cm_notes_by_category';
+
+        public function __construct() {
+            add_action('admin_menu', array($this, 'register_admin_menu'));
+            add_action('admin_init', array($this, 'register_settings'));
+
+            add_action('admin_post_blink_cm_export_json', array($this, 'export_json'));
+            add_action('admin_post_blink_cm_export_csv', array($this, 'export_csv'));
+
+            add_action('admin_enqueue_scripts', array($this, 'enqueue_assets'));
+        }
+
+        public function register_admin_menu() {
+            add_menu_page(
+                'Blink Categorías',
+                'Blink Categorías',
+                'manage_woocommerce',
+                'blink-categorias-manager',
+                array($this, 'render_admin_page'),
+                'dashicons-category',
+                56
+            );
+        }
+
+        public function register_settings() {
+            register_setting(
+                'blink_cm_settings_group',
+                $this->option_notes_global,
+                array(
+                    'type'              => 'string',
+                    'sanitize_callback' => array($this, 'sanitize_textarea'),
+                    'default'           => '',
+                )
+            );
+
+            register_setting(
+                'blink_cm_settings_group',
+                $this->option_notes_by_cat,
+                array(
+                    'type'              => 'array',
+                    'sanitize_callback' => array($this, 'sanitize_category_notes'),
+                    'default'           => array(),
+                )
+            );
+        }
+
+        public function enqueue_assets($hook) {
+            if ($hook !== 'toplevel_page_blink-categorias-manager') {
+                return;
+            }
+
+            wp_add_inline_style('wp-admin', $this->get_admin_css());
+            wp_add_inline_script('jquery-core', $this->get_admin_js());
+        }
+
+        public function sanitize_textarea($value) {
+            return wp_kses_post($value);
+        }
+
+        public function sanitize_category_notes($input) {
+            $sanitized = array();
+
+            if (!is_array($input)) {
+                return $sanitized;
+            }
+
+            foreach ($input as $cat_id => $note) {
+                $cat_id = absint($cat_id);
+                if ($cat_id > 0) {
+                    $sanitized[$cat_id] = wp_kses_post($note);
+                }
+            }
+
+            return $sanitized;
+        }
+
+        private function is_woocommerce_active() {
+            return class_exists('WooCommerce');
+        }
+
+        private function get_categories() {
+            $terms = get_terms(array(
+                'taxonomy'   => 'product_cat',
+                'hide_empty' => false,
+            ));
+
+            if (is_wp_error($terms) || empty($terms)) {
+                return array();
+            }
+
+            $categories = array();
+
+            foreach ($terms as $term) {
+                $categories[] = array(
+                    'term_id'      => $term->term_id,
+                    'name'         => $term->name,
+                    'slug'         => $term->slug,
+                    'parent'       => $term->parent,
+                    'count'        => $term->count,
+                    'description'  => $term->description,
+                    'full_path'    => $this->get_category_full_path($term->term_id),
+                    'parent_name'  => $term->parent ? $this->get_term_name($term->parent) : '—',
+                    'level'        => $this->get_category_level($term->term_id),
+                );
+            }
+
+            usort($categories, function ($a, $b) {
+                return strcmp($a['full_path'], $b['full_path']);
+            });
+
+            return $categories;
+        }
+
+        private function get_term_name($term_id) {
+            $term = get_term($term_id, 'product_cat');
+            if (!$term || is_wp_error($term)) {
+                return '—';
+            }
+            return $term->name;
+        }
+
+        private function get_category_full_path($term_id) {
+            $parts = array();
+            $current_id = $term_id;
+            $safety = 0;
+
+            while ($current_id && $safety < 50) {
+                $term = get_term($current_id, 'product_cat');
+
+                if (!$term || is_wp_error($term)) {
+                    break;
+                }
+
+                array_unshift($parts, $term->name);
+                $current_id = (int) $term->parent;
+                $safety++;
+            }
+
+            return implode(' > ', $parts);
+        }
+
+        private function get_category_level($term_id) {
+            $level = 0;
+            $current_id = $term_id;
+            $safety = 0;
+
+            while ($current_id && $safety < 50) {
+                $term = get_term($current_id, 'product_cat');
+                if (!$term || is_wp_error($term) || !$term->parent) {
+                    break;
+                }
+                $level++;
+                $current_id = (int) $term->parent;
+                $safety++;
+            }
+
+            return $level;
+        }
+
+        private function get_summary($categories) {
+            $summary = array(
+                'total'           => count($categories),
+                'top_level'       => 0,
+                'subcategories'   => 0,
+                'products_total'  => 0,
+            );
+
+            foreach ($categories as $cat) {
+                if ((int)$cat['parent'] === 0) {
+                    $summary['top_level']++;
+                } else {
+                    $summary['subcategories']++;
+                }
+
+                $summary['products_total'] += (int)$cat['count'];
+            }
+
+            return $summary;
+        }
+
+        public function render_admin_page() {
+            if (!current_user_can('manage_woocommerce')) {
+                wp_die('No tenés permisos para ver esta página.');
+            }
+
+            $woo_active     = $this->is_woocommerce_active();
+            $categories     = $woo_active ? $this->get_categories() : array();
+            $summary        = $this->get_summary($categories);
+            $global_notes   = get_option($this->option_notes_global, '');
+            $notes_by_cat   = get_option($this->option_notes_by_cat, array());
+
+            ?>
+            <div class="wrap blink-cm-wrap">
+                <h1>Blink Categorías Manager</h1>
+
+                <p class="blink-cm-intro">
+                    Este panel detecta las categorías de productos de WooCommerce, las organiza y te deja documentarlas.
+                </p>
+
+                <?php if (!$woo_active) : ?>
+                    <div class="notice notice-error">
+                        <p><strong>WooCommerce no está activo.</strong> Este plugin necesita WooCommerce para leer las categorías de productos.</p>
+                    </div>
+                <?php else : ?>
+
+                    <div class="blink-cm-summary-cards">
+                        <div class="blink-cm-card">
+                            <span class="blink-cm-card-label">Total categorías</span>
+                            <strong><?php echo esc_html($summary['total']); ?></strong>
+                        </div>
+                        <div class="blink-cm-card">
+                            <span class="blink-cm-card-label">Categorías padre</span>
+                            <strong><?php echo esc_html($summary['top_level']); ?></strong>
+                        </div>
+                        <div class="blink-cm-card">
+                            <span class="blink-cm-card-label">Subcategorías</span>
+                            <strong><?php echo esc_html($summary['subcategories']); ?></strong>
+                        </div>
+                        <div class="blink-cm-card">
+                            <span class="blink-cm-card-label">Suma de productos</span>
+                            <strong><?php echo esc_html($summary['products_total']); ?></strong>
+                        </div>
+                    </div>
+
+                    <div class="blink-cm-toolbar">
+                        <input type="text" id="blink-cm-search" placeholder="Buscar por nombre, slug, ruta, ID..." />
+
+                        <button type="button" class="button" id="blink-cm-refresh">Refrescar tabla</button>
+
+                        <a href="<?php echo esc_url(admin_url('admin-post.php?action=blink_cm_export_json&_wpnonce=' . wp_create_nonce('blink_cm_export_json'))); ?>" class="button button-secondary">
+                            Exportar JSON
+                        </a>
+
+                        <a href="<?php echo esc_url(admin_url('admin-post.php?action=blink_cm_export_csv&_wpnonce=' . wp_create_nonce('blink_cm_export_csv'))); ?>" class="button button-secondary">
+                            Exportar CSV
+                        </a>
+                    </div>
+
+                    <form method="post" action="options.php">
+                        <?php settings_fields('blink_cm_settings_group'); ?>
+
+                        <div class="blink-cm-box">
+                            <h2>Notas globales</h2>
+                            <p>Usá este espacio para escribir toda la lógica, ideas, reglas, pendientes o estructura que ocupés.</p>
+                            <textarea
+                                name="<?php echo esc_attr($this->option_notes_global); ?>"
+                                rows="10"
+                                class="large-text code"
+                                placeholder="Ejemplo:
+- Laptops: revisar subcategorías
+- Accesorios baratos: más margen
+- Categorías por proveedor
+- Mapear slugs raros"><?php echo esc_textarea($global_notes); ?></textarea>
+                        </div>
+
+                        <div class="blink-cm-box">
+                            <h2>Listado de categorías detectadas</h2>
+
+                            <?php if (empty($categories)) : ?>
+                                <p>No se encontraron categorías de producto.</p>
+                            <?php else : ?>
+                                <table class="widefat fixed striped blink-cm-table" id="blink-cm-table">
+                                    <thead>
+                                        <tr>
+                                            <th style="width:70px;">ID</th>
+                                            <th style="width:220px;">Nombre</th>
+                                            <th style="width:180px;">Slug</th>
+                                            <th style="width:180px;">Padre</th>
+                                            <th style="width:90px;">Nivel</th>
+                                            <th style="width:90px;">Productos</th>
+                                            <th>Ruta completa</th>
+                                            <th style="width:320px;">Notas por categoría</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($categories as $cat) : ?>
+                                            <tr
+                                                data-search="<?php echo esc_attr(
+                                                    strtolower(
+                                                        $cat['term_id'] . ' ' .
+                                                        $cat['name'] . ' ' .
+                                                        $cat['slug'] . ' ' .
+                                                        $cat['parent_name'] . ' ' .
+                                                        $cat['full_path']
+                                                    )
+                                                ); ?>"
+                                            >
+                                                <td><?php echo esc_html($cat['term_id']); ?></td>
+                                                <td>
+                                                    <strong><?php echo esc_html($cat['name']); ?></strong>
+                                                </td>
+                                                <td><code><?php echo esc_html($cat['slug']); ?></code></td>
+                                                <td><?php echo esc_html($cat['parent_name']); ?></td>
+                                                <td><?php echo esc_html($cat['level']); ?></td>
+                                                <td><?php echo esc_html($cat['count']); ?></td>
+                                                <td><?php echo esc_html($cat['full_path']); ?></td>
+                                                <td>
+                                                    <textarea
+                                                        name="<?php echo esc_attr($this->option_notes_by_cat); ?>[<?php echo esc_attr($cat['term_id']); ?>]"
+                                                        rows="4"
+                                                        class="large-text"
+                                                        placeholder="Notas para esta categoría..."><?php echo isset($notes_by_cat[$cat['term_id']]) ? esc_textarea($notes_by_cat[$cat['term_id']]) : ''; ?></textarea>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            <?php endif; ?>
+                        </div>
+
+                        <?php submit_button('Guardar notas y configuración'); ?>
+                    </form>
+
+                    <div class="blink-cm-box">
+                        <h2>Qué podés usar después</h2>
+                        <ul>
+                            <li>Mapear categorías para reglas de margen</li>
+                            <li>Identificar categorías vacías o duplicadas</li>
+                            <li>Preparar lógica por categoría y subcategoría</li>
+                            <li>Usar los slugs e IDs para otro plugin más avanzado</li>
+                        </ul>
+                    </div>
+
+                <?php endif; ?>
+            </div>
+            <?php
+        }
+
+        public function export_json() {
+            if (!current_user_can('manage_woocommerce')) {
+                wp_die('No autorizado.');
+            }
+
+            check_admin_referer('blink_cm_export_json');
+
+            $categories = $this->get_categories();
+            $notes_by_cat = get_option($this->option_notes_by_cat, array());
+            $global_notes = get_option($this->option_notes_global, '');
+
+            $data = array(
+                'exported_at'   => current_time('mysql'),
+                'global_notes'  => $global_notes,
+                'categories'    => array(),
+            );
+
+            foreach ($categories as $cat) {
+                $data['categories'][] = array(
+                    'id'          => $cat['term_id'],
+                    'name'        => $cat['name'],
+                    'slug'        => $cat['slug'],
+                    'parent_id'   => $cat['parent'],
+                    'parent_name' => $cat['parent_name'],
+                    'level'       => $cat['level'],
+                    'count'       => $cat['count'],
+                    'full_path'   => $cat['full_path'],
+                    'description' => $cat['description'],
+                    'notes'       => isset($notes_by_cat[$cat['term_id']]) ? $notes_by_cat[$cat['term_id']] : '',
+                );
+            }
+
+            nocache_headers();
+            header('Content-Type: application/json; charset=utf-8');
+            header('Content-Disposition: attachment; filename=blink-categorias-export.json');
+
+            echo wp_json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        public function export_csv() {
+            if (!current_user_can('manage_woocommerce')) {
+                wp_die('No autorizado.');
+            }
+
+            check_admin_referer('blink_cm_export_csv');
+
+            $categories   = $this->get_categories();
+            $notes_by_cat = get_option($this->option_notes_by_cat, array());
+
+            nocache_headers();
+            header('Content-Type: text/csv; charset=utf-8');
+            header('Content-Disposition: attachment; filename=blink-categorias-export.csv');
+
+            $output = fopen('php://output', 'w');
+
+            fputcsv($output, array(
+                'ID',
+                'Nombre',
+                'Slug',
+                'Parent ID',
+                'Parent Name',
+                'Nivel',
+                'Productos',
+                'Ruta Completa',
+                'Descripcion',
+                'Notas'
+            ));
+
+            foreach ($categories as $cat) {
+                fputcsv($output, array(
+                    $cat['term_id'],
+                    $cat['name'],
+                    $cat['slug'],
+                    $cat['parent'],
+                    $cat['parent_name'],
+                    $cat['level'],
+                    $cat['count'],
+                    $cat['full_path'],
+                    $cat['description'],
+                    isset($notes_by_cat[$cat['term_id']]) ? wp_strip_all_tags($notes_by_cat[$cat['term_id']]) : '',
+                ));
+            }
+
+            fclose($output);
+            exit;
+        }
+
+        private function get_admin_css() {
+            return "
+                .blink-cm-wrap {
+                    max-width: 1600px;
+                }
+
+                .blink-cm-intro {
+                    margin-bottom: 18px;
+                }
+
+                .blink-cm-summary-cards {
+                    display: flex;
+                    gap: 16px;
+                    flex-wrap: wrap;
+                    margin: 20px 0;
+                }
+
+                .blink-cm-card {
+                    background: #fff;
+                    border: 1px solid #dcdcde;
+                    border-radius: 8px;
+                    padding: 16px 18px;
+                    min-width: 180px;
+                    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+                }
+
+                .blink-cm-card-label {
+                    display: block;
+                    color: #50575e;
+                    margin-bottom: 8px;
+                    font-size: 12px;
+                    text-transform: uppercase;
+                    letter-spacing: .03em;
+                }
+
+                .blink-cm-card strong {
+                    font-size: 24px;
+                }
+
+                .blink-cm-toolbar {
+                    display: flex;
+                    gap: 10px;
+                    align-items: center;
+                    flex-wrap: wrap;
+                    margin: 20px 0;
+                }
+
+                .blink-cm-toolbar input[type='text'] {
+                    min-width: 320px;
+                    padding: 6px 10px;
+                }
+
+                .blink-cm-box {
+                    background: #fff;
+                    border: 1px solid #dcdcde;
+                    border-radius: 8px;
+                    padding: 18px;
+                    margin-bottom: 20px;
+                    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+                }
+
+                .blink-cm-table th,
+                .blink-cm-table td {
+                    vertical-align: top;
+                }
+
+                .blink-cm-table textarea {
+                    min-height: 90px;
+                }
+            ";
+        }
+
+        private function get_admin_js() {
+            return "
+                jQuery(function($) {
+                    const \$search = $('#blink-cm-search');
+                    const \$rows   = $('#blink-cm-table tbody tr');
+
+                    \$search.on('input', function() {
+                        const value = ($(this).val() || '').toLowerCase().trim();
+
+                        \$rows.each(function() {
+                            const haystack = ($(this).data('search') || '').toString();
+                            if (!value || haystack.indexOf(value) !== -1) {
+                                $(this).show();
+                            } else {
+                                $(this).hide();
+                            }
+                        });
+                    });
+
+                    $('#blink-cm-refresh').on('click', function() {
+                        window.location.reload();
+                    });
+                });
+            ";
+        }
+    }
+
+    new Blink_Categorias_Manager();
+}
